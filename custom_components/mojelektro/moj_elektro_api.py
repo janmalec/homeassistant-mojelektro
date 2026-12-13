@@ -1,10 +1,11 @@
+import asyncio
 from datetime import datetime, timedelta, date
 import json
 import aiohttp
 import logging
 from dateutil import parser
 
-from .const import SETUP_TAG_15_ARRAY, SETUP_TAG_ARRAY, READING_TYPE_ARRAY, SETUP_TAG_BLOCKS_ARRAY, MAX_DAYS_PER_REQUEST, YEARLY_SENSORS
+from .const import SETUP_TAG_15_ARRAY, SETUP_TAG_ARRAY, READING_TYPE_ARRAY, SETUP_TAG_BLOCKS_ARRAY, MAX_DAYS_PER_REQUEST, YEARLY_SENSORS, REQUEST_PAUSE, RATE_LIMIT_RETRIES, RATE_LIMIT_WAIT
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,6 +27,8 @@ class MojElektroApi:
         self.year_base = {}
         # Extra information for sensors (e.g. the time the data is valid until)
         self.attributes = {}
+        # Pause between requests when fetching long ranges (seconds)
+        self.request_pause = REQUEST_PAUSE
 
 
     async def validate_token(self):
@@ -133,15 +136,30 @@ class MojElektroApi:
 
 
     async def _get_json(self, url):
-        """GET an API url and return the parsed JSON, or None."""
+        """GET an API url and return the parsed JSON, or None.
+
+        On HTTP 429 (too many requests) it waits and tries again a few times.
+        """
         headers = {"accept": "application/json", "X-API-TOKEN": self.token}
-        try:
-            async with self.session.get(url, headers=headers) as response:
-                if response.status == 200:
-                    return await response.json()
-                _LOGGER.error("HTTP error %s when getting %s", response.status, url.split('?')[0])
-        except aiohttp.ClientError as e:
-            _LOGGER.error("Error making API call: %s", e)
+        for attempt in range(RATE_LIMIT_RETRIES + 1):
+            try:
+                async with self.session.get(url, headers=headers) as response:
+                    if response.status == 200:
+                        return await response.json()
+                    if response.status == 429 and attempt < RATE_LIMIT_RETRIES:
+                        wait = RATE_LIMIT_WAIT * (attempt + 1)
+                        try:
+                            wait = max(wait, int(response.headers.get("Retry-After", 0)))
+                        except (TypeError, ValueError, AttributeError):
+                            pass
+                        _LOGGER.debug("Moj Elektro rate limit, waiting %s s", wait)
+                        await asyncio.sleep(min(wait, 300))
+                        continue
+                    _LOGGER.error("HTTP error %s when getting %s", response.status, url.split('?')[0])
+                    return None
+            except aiohttp.ClientError as e:
+                _LOGGER.error("Error making API call: %s", e)
+                return None
         return None
 
     def _reading_types_param(self, tags):
@@ -153,7 +171,7 @@ class MojElektroApi:
                 params += "&option=ReadingType%3D" + reading_type
         return params
 
-    async def get_readings(self, start, end, tags):
+    async def get_readings(self, start, end, tags, partial=False):
         """Return {tag: [(aware datetime, float), ...]} for start..end (dates).
 
         The API accepts at most 35 days per request, so longer ranges are split.
@@ -162,7 +180,8 @@ class MojElektroApi:
         Daily registers include both start and end; the timestamp is the
         moment of the reading (00:00).
         Neighbouring chunks share their boundary date, duplicates are dropped.
-        Returns None if any request fails.
+        Returns None if a request fails, or with partial=True what was fetched
+        before the failure (None if nothing was).
         """
         reading_types = json.loads(READING_TYPE_ARRAY)
         result = {tag: [] for tag in tags}
@@ -172,8 +191,13 @@ class MojElektroApi:
             chunk_end = min(chunk_start + timedelta(days=MAX_DAYS_PER_REQUEST), end)
             url = (f'https://api.informatika.si/mojelektro/v1/meter-readings?usagePoint={self.meter_id}'
                    f'&startTime={chunk_start.isoformat()}&endTime={chunk_end.isoformat()}{params}')
+            if chunk_start != start:
+                await asyncio.sleep(self.request_pause)  # be gentle with the API
             data = await self._get_json(url)
             if data is None or 'intervalBlocks' not in data:
+                if partial and chunk_start != start:
+                    _LOGGER.info("Moj Elektro: got data up to %s, the rest follows later", chunk_start)
+                    break
                 return None
             for block in data.get('intervalBlocks') or []:
                 tag = self.find_tag(block.get("readingType"), reading_types, 1)

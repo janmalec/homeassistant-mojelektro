@@ -6,6 +6,10 @@ CONF_DECIMAL = "decimal"
 
 # The API refuses ranges longer than 35 days; stay below that.
 MAX_DAYS_PER_REQUEST = 30
+# The API rate-limits bursts (HTTP 429): pause between requests and retry
+REQUEST_PAUSE = 5
+RATE_LIMIT_RETRIES = 3
+RATE_LIMIT_WAIT = 30
 
 # Sensors with the meter registers and the year-to-date totals
 YEARLY_SENSORS = ["meter_input", "meter_output", "yearly_input", "yearly_output", "yearly_balance"]

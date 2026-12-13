@@ -52,6 +52,10 @@ class FakeMojElektro:
         self.published_until = published_until
         self.calls: list[str] = []
         self.missing: set[datetime] = set()
+        # status codes to return for the next requests (e.g. [429]) before normal answers
+        self.fail_next: list[int] = []
+        # answer 429 to every meter-readings request after this many (None = never)
+        self.limit_after: int | None = None
 
     def register(self, tag: str, day: date) -> float:
         """Meter register at 00:00 on `day` (base + everything before that day)."""
@@ -73,7 +77,12 @@ class FakeMojElektro:
 
     def handle(self, url: str):
         self.calls.append(url)
+        if self.fail_next:
+            return self.fail_next.pop(0), {}
         u = urlparse(url)
+        if self.limit_after is not None and "meter-readings" in u.path:
+            if sum("meter-readings" in c for c in self.calls) > self.limit_after:
+                return 429, {}
         if "meter-readings" not in u.path:
             return 200, {}  # merilno-mesto etc.: not needed for these tests
         q = parse_qs(u.query)
@@ -106,6 +115,7 @@ class FakeResponse:
     def __init__(self, status, payload):
         self.status = status
         self._payload = payload
+        self.headers = {}
 
     async def json(self):
         return self._payload

@@ -67,6 +67,25 @@ async def test_get_readings_failure_returns_none():
     assert await api.get_readings(YEAR_START, date(2026, 2, 1), ["A+"]) is None
 
 
+async def test_rate_limit_is_retried():
+    server = FakeMojElektro(YEAR_START, PUBLISHED)
+    server.fail_next = [429, 429]
+    api = MojElektroApi("token", METER, None, FakeSession(server))
+    data = await api.get_readings(date(2026, 2, 1), date(2026, 2, 2), ["A+"])
+    assert data is not None and len(data["A+"]) == 96
+
+
+async def test_partial_returns_what_was_fetched():
+    server = FakeMojElektro(YEAR_START, PUBLISHED)
+    server.limit_after = 2
+    api = MojElektroApi("token", METER, None, FakeSession(server))
+    assert await api.get_readings(date(2026, 1, 1), date(2026, 4, 1), ["A+"]) is None
+    server.calls.clear()
+    data = await api.get_readings(date(2026, 1, 1), date(2026, 4, 1), ["A+"], partial=True)
+    # two chunks of 30 days arrived, the third was refused
+    assert [ts for ts, _ in data["A+"]] == list(quarters(date(2026, 1, 1), date(2026, 3, 2)))
+
+
 def test_hourly_totals_dst_and_tail():
     readings = [(e, quarter_value("A+", e)) for e in quarters(date(2026, 3, 28), date(2026, 3, 31))]
     readings = readings[:-2]  # last hour incomplete: not published yet
@@ -154,6 +173,22 @@ async def test_backfill_and_incremental(setup, freezer):
     assert max(abs(d) for d in diffs) < 1e-6
     # the incremental runs only needed small requests
     assert len(server.calls) - calls_after_backfill < 40
+
+
+async def test_backfill_resumes_after_rate_limit(setup, freezer):
+    hass, server, _entry = setup
+    server.limit_after = len([c for c in server.calls if "meter-readings" in c]) + 4
+    await run_importer(hass, freezer, 61)
+    sid_in = statistic_id(METER, "energy_input")
+    year = dt_util.as_utc(datetime(2026, 1, 1, tzinfo=TZ))
+    rows = await hass.async_add_executor_job(stats_sum, hass, sid_in, year, None)
+    assert 0 < len(rows) < 8000  # part of the year, saved
+    server.limit_after = None
+    await run_importer(hass, freezer, 2 * 3600)
+    rows = await hass.async_add_executor_job(stats_sum, hass, sid_in, year, None)
+    assert rows[-1]["sum"] == pytest.approx(expected_total("A+", YEAR_START, PUBLISHED), abs=0.01)
+    diffs = [b["sum"] - a["sum"] - b["state"] for a, b in zip(rows, rows[1:])]
+    assert max(abs(d) for d in diffs) < 1e-6
 
 
 async def test_yearly_sensors(setup):

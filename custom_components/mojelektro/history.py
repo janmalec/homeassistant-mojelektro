@@ -194,7 +194,7 @@ class StatisticsImporter:
         if first_day > today:
             return
 
-        readings = await self.api.get_readings(first_day, today, list(SERIES))
+        readings = await self.api.get_readings(first_day, today, list(SERIES), partial=True)
         if readings is None:
             _LOGGER.warning("Could not fetch 15 minute data from Moj Elektro; will retry later.")
             return
