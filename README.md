@@ -6,6 +6,14 @@
 
 # Home Assistant Integration of Moj Elektro electricity meter 
 
+> [!NOTE]
+> **Fork of [frlequ/homeassistant-mojelektro](https://github.com/frlequ/homeassistant-mojelektro)** with these changes (v0.3.0):
+> - Works with Home Assistant 2026.12+ (device `model` must be a string, upstream issue #65).
+> - No blocking file read in the event loop (upstream #54, #62).
+> - New sensors: `meter_input` / `meter_output` (meter registers) and `yearly_input`, `yearly_output`, `yearly_balance` (year to date, from the meter registers; useful for net metering). Attribute `data_until` says up to when the data is valid. On 1 January they show the final totals of the year that just ended.
+> - Correct hourly long-term statistics with the right timestamps: `mojelektro:<meter>_energy_input` and `mojelektro:<meter>_energy_output`. On first start they are **backfilled from 1 January** of the current year; afterwards the last 48 hours are re-imported every 2 hours to pick up corrections. Use them in the Energy dashboard or statistics cards.
+> - The daily / monthly / 15 min sensors no longer have a state class. They are values from yesterday, not a running meter, so the statistics HA made from them were wrong. Home Assistant will offer to delete those old statistics (Settings → Repairs).
+
 This is an updated version of the custom component for integrating electric utility meter data into Home Assistant. It no longer requires a local certificate to access Moj Elektro but utilizes a **new API** service provided by Informatika.si.
 
 ![Screenshot of a Moj Electro in Home Assistant using Apex Chart Card.](/assets/energy.jpg)
@@ -59,7 +67,7 @@ https://github.com/frlequ/network-tariff-card
 - [X] Add decimals options for meters
 - [X] Add tariff block power
 - [X] Add energy consumption by blocks
-- [ ] Add option to save to long term statistics
+- [X] Add long term statistics (with backfill)
 - [X] Multi-language Support
     - [X] English
     - [ ] Slovenian

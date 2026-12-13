@@ -1,10 +1,11 @@
+import asyncio
 from datetime import datetime, timedelta, date
 import json
 import aiohttp
 import logging
 from dateutil import parser
 
-from .const import SETUP_TAG_15_ARRAY, SETUP_TAG_ARRAY, READING_TYPE_ARRAY, SETUP_TAG_BLOCKS_ARRAY
+from .const import SETUP_TAG_15_ARRAY, SETUP_TAG_ARRAY, READING_TYPE_ARRAY, SETUP_TAG_BLOCKS_ARRAY, MAX_DAYS_PER_REQUEST, YEARLY_SENSORS, REQUEST_PAUSE, RATE_LIMIT_RETRIES, RATE_LIMIT_WAIT
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -22,6 +23,12 @@ class MojElektroApi:
         self.cacheOK = False
         self.last_data = None
         self.first_load = None
+        # Meter register (cumulative) values at 00:00 on 1 January, per year
+        self.year_base = {}
+        # Extra information for sensors (e.g. the time the data is valid until)
+        self.attributes = {}
+        # Pause between requests when fetching long ranges (seconds)
+        self.request_pause = REQUEST_PAUSE
 
 
     async def validate_token(self):
@@ -75,6 +82,9 @@ class MojElektroApi:
                 #organize sensors
                 sensor_return.update(self.sensors_output(cache.get('15'), json.loads(SETUP_TAG_15_ARRAY)))
                 sensor_return.update(self.sensors_output(cache.get('meter'), json.loads(SETUP_TAG_ARRAY)))
+
+                # Meter registers and year-to-date totals
+                sensor_return.update(await self.yearly_output(cache.get('meter')))
                 
                 #calc consumption by blocks
                 sensor_return.update(self.consumption_by_block(cache.get('15'), json.loads(SETUP_TAG_BLOCKS_ARRAY)))
@@ -124,6 +134,141 @@ class MojElektroApi:
             _LOGGER.debug("Cache has stored data. Will use self.cache.")
         return self.cache
 
+
+    async def _get_json(self, url):
+        """GET an API url and return the parsed JSON, or None.
+
+        On HTTP 429 (too many requests) it waits and tries again a few times.
+        """
+        headers = {"accept": "application/json", "X-API-TOKEN": self.token}
+        for attempt in range(RATE_LIMIT_RETRIES + 1):
+            try:
+                async with self.session.get(url, headers=headers) as response:
+                    if response.status == 200:
+                        return await response.json()
+                    if response.status == 429 and attempt < RATE_LIMIT_RETRIES:
+                        wait = RATE_LIMIT_WAIT * (attempt + 1)
+                        try:
+                            wait = max(wait, int(response.headers.get("Retry-After", 0)))
+                        except (TypeError, ValueError, AttributeError):
+                            pass
+                        _LOGGER.debug("Moj Elektro rate limit, waiting %s s", wait)
+                        await asyncio.sleep(min(wait, 300))
+                        continue
+                    _LOGGER.error("HTTP error %s when getting %s", response.status, url.split('?')[0])
+                    return None
+            except aiohttp.ClientError as e:
+                _LOGGER.error("Error making API call: %s", e)
+                return None
+        return None
+
+    def _reading_types_param(self, tags):
+        """Build the ReadingType url options for the given tags (A+, A-, A+_T0 ...)."""
+        params = ""
+        for tag in tags:
+            reading_type = self.find_tag(tag, json.loads(READING_TYPE_ARRAY), 2)
+            if reading_type is not None:
+                params += "&option=ReadingType%3D" + reading_type
+        return params
+
+    async def get_readings(self, start, end, tags, partial=False):
+        """Return {tag: [(aware datetime, float), ...]} for start..end (dates).
+
+        The API accepts at most 35 days per request, so longer ranges are split.
+        15 minute data covers the days start..end-1; each timestamp is the END
+        of its interval, so the last one is end 00:00.
+        Daily registers include both start and end; the timestamp is the
+        moment of the reading (00:00).
+        Neighbouring chunks share their boundary date, duplicates are dropped.
+        Returns None if a request fails, or with partial=True what was fetched
+        before the failure (None if nothing was).
+        """
+        reading_types = json.loads(READING_TYPE_ARRAY)
+        result = {tag: [] for tag in tags}
+        params = self._reading_types_param(tags)
+        chunk_start = start
+        while True:
+            chunk_end = min(chunk_start + timedelta(days=MAX_DAYS_PER_REQUEST), end)
+            url = (f'https://api.informatika.si/mojelektro/v1/meter-readings?usagePoint={self.meter_id}'
+                   f'&startTime={chunk_start.isoformat()}&endTime={chunk_end.isoformat()}{params}')
+            if chunk_start != start:
+                await asyncio.sleep(self.request_pause)  # be gentle with the API
+            data = await self._get_json(url)
+            if data is None or 'intervalBlocks' not in data:
+                if partial and chunk_start != start:
+                    _LOGGER.info("Moj Elektro: got data up to %s, the rest follows later", chunk_start)
+                    break
+                return None
+            for block in data.get('intervalBlocks') or []:
+                tag = self.find_tag(block.get("readingType"), reading_types, 1)
+                if tag not in result:
+                    continue
+                for reading in block.get("intervalReadings") or []:
+                    try:
+                        ts = datetime.fromisoformat(reading["timestamp"])
+                        result[tag].append((ts, float(reading["value"])))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+            if chunk_end >= end:
+                break
+            chunk_start = chunk_end
+        for tag in result:
+            # Chunks overlap on the boundary day: keep one value per timestamp
+            result[tag] = sorted(dict(result[tag]).items())
+        return result
+
+    def _latest_register(self, meter_blocks, tag):
+        """Return (timestamp, value) of the newest daily register reading for tag."""
+        reading_type = self.find_tag(tag, json.loads(READING_TYPE_ARRAY), 2)
+        for block in meter_blocks or []:
+            if block.get("readingType") != reading_type:
+                continue
+            readings = block.get("intervalReadings") or []
+            if readings:
+                last = readings[-1]
+                try:
+                    return datetime.fromisoformat(last["timestamp"]), float(last["value"])
+                except (KeyError, TypeError, ValueError):
+                    return None
+        return None
+
+    async def yearly_output(self, meter_blocks):
+        """Meter registers and year-to-date import, export and balance.
+
+        The year is the one the newest reading belongs to: the 00:00 reading on
+        1 January closes the previous year, so on that day the sensors show the
+        final totals of the year that just ended.
+        """
+        out = {key: None for key in YEARLY_SENSORS}
+        latest_in = self._latest_register(meter_blocks, "A+_T0")
+        latest_out = self._latest_register(meter_blocks, "A-_T0")
+        if latest_in is None or latest_out is None:
+            return out
+
+        data_until = latest_in[0]
+        year = (data_until - timedelta(seconds=1)).year
+        if year not in self.year_base:
+            base_day = date(year, 1, 1)
+            base = await self.get_readings(base_day, base_day, ["A+_T0", "A-_T0"])
+            if not base or not base["A+_T0"] or not base["A-_T0"]:
+                _LOGGER.warning("Could not read the meter register for 1 January %s.", year)
+                return out
+            self.year_base = {year: (base["A+_T0"][0][1], base["A-_T0"][0][1])}
+        base_in, base_out = self.year_base[year]
+
+        yearly_in = latest_in[1] - base_in
+        yearly_out = latest_out[1] - base_out
+        out.update({
+            "meter_input": str(round(latest_in[1], self.decimal)),
+            "meter_output": str(round(latest_out[1], self.decimal)),
+            "yearly_input": str(round(yearly_in, self.decimal)),
+            "yearly_output": str(round(yearly_out, self.decimal)),
+            "yearly_balance": str(round(yearly_out - yearly_in, self.decimal)),
+        })
+        attrs = {"data_until": data_until.isoformat(), "year": year}
+        for key in YEARLY_SENSORS:
+            self.attributes[key] = attrs
+        return out
 
     def get15MinOffset(self):
         """Get 15min index."""

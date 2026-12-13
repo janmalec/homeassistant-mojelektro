@@ -4,6 +4,16 @@ CONF_TOKEN = "token"  # Adjusted from TOKEN to CONF_TOKEN
 CONF_METER_ID = "meter_id"  # Adjusted from METER_ID to CONF_METER_ID
 CONF_DECIMAL = "decimal"
 
+# The API refuses ranges longer than 35 days; stay below that.
+MAX_DAYS_PER_REQUEST = 30
+# The API rate-limits bursts (HTTP 429): pause between requests and retry
+REQUEST_PAUSE = 5
+RATE_LIMIT_RETRIES = 3
+RATE_LIMIT_WAIT = 30
+
+# Sensors with the meter registers and the year-to-date totals
+YEARLY_SENSORS = ["meter_input", "meter_output", "yearly_input", "yearly_output", "yearly_balance"]
+
 SETUP_TAG_BLOCKS_ARRAY = '[{"oznaka": "blok_1", "sensor": "daily_input_blok_1"}, {"oznaka": "blok_2", "sensor": "daily_input_blok_2"}, {"oznaka": "blok_3", "sensor": "daily_input_blok_3"}, {"oznaka": "blok_4", "sensor": "daily_input_blok_4"}, {"oznaka": "blok_5", "sensor": "daily_input_blok_5"}]'
 SETUP_TAG_15_ARRAY = '[{"oznaka": "A+", "sensor": "15min_input"}, {"oznaka": "A-", "sensor": "15min_output"}]'
 SETUP_TAG_ARRAY = '[{"oznaka": "A+_T0", "sensor": "daily_input"}, {"oznaka": "A+_T1", "sensor": "daily_input_peak"}, {"oznaka": "A+_T2", "sensor": "daily_input_offpeak"}, {"oznaka": "A-_T0", "sensor": "daily_output"}, {"oznaka": "A-_T1", "sensor": "daily_output_peak"}, {"oznaka": "A-_T2", "sensor": "daily_output_offpeak"}]'

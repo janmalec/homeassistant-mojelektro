@@ -3,10 +3,14 @@
   "name": "Moj Elektro",
   "codeowners": [],
   "config_flow": true,
-  "dependencies": [],
-  "documentation": "https://github.com/frlequ/homeassistant-mojelektro",
+  "dependencies": [
+    "recorder"
+  ],
+  "documentation": "https://github.com/janmalec/homeassistant-mojelektro",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/frlequ/homeassistant-mojelektro/issues",
-  "requirements": ["requests>=2.25.1"],
-  "version": "0.2.6"
+  "issue_tracker": "https://github.com/janmalec/homeassistant-mojelektro/issues",
+  "requirements": [
+    "requests>=2.25.1"
+  ],
+  "version": "0.3.0"
 }
